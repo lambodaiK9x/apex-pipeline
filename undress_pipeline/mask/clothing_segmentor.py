@@ -97,6 +97,7 @@ class ClothingSegmentor:
         self.model = None
         self.processor = None
         self.device = "cpu"
+        self.dtype = None
         self.ckpt_path: Optional[Path] = None
         self._init_model()
 
@@ -175,19 +176,21 @@ class ClothingSegmentor:
         if not (path and path.exists() and any(path.iterdir())):
             raise RuntimeError(f"segformer_clothes snapshot missing at {path}")
 
+        import torch
         from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
 
-        import torch
-
-        dtype = torch.float16 if self.device == "cuda" else torch.float32
+        # Always float32: the processor emits float32 pixel_values, and the B2
+        # parser is tiny (~110 MB) so fp16 buys nothing and mismatched dtypes
+        # crash conv2d with "Input type (float) and bias type (c10::Half)...".
+        self.dtype = torch.float32
         self.processor = SegformerImageProcessor.from_pretrained(str(path))
         self.model = (
-            SegformerForSemanticSegmentation.from_pretrained(str(path), torch_dtype=dtype)
+            SegformerForSemanticSegmentation.from_pretrained(str(path), torch_dtype=self.dtype)
             .to(self.device)
             .eval()
         )
         self.backend = "segformer"
-        logger.info(f"SegFormer clothes parser loaded from {path} on {self.device} ({dtype})")
+        logger.info(f"SegFormer clothes parser loaded from {path} on {self.device} ({self.dtype})")
         return True
 
     # ------------------------------------------------------------------
@@ -244,7 +247,12 @@ class ClothingSegmentor:
 
             h, w = image.shape[:2]
             inputs = self.processor(images=Image.fromarray(image), return_tensors="pt")
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            # Match the model's device AND floating dtype (processor gives float32)
+            model_dtype = self.dtype or next(self.model.parameters()).dtype
+            inputs = {
+                k: (v.to(self.device, dtype=model_dtype) if v.is_floating_point() else v.to(self.device))
+                for k, v in inputs.items()
+            }
 
             with torch.inference_mode():
                 logits = self.model(**inputs).logits  # (1, C, h/4, w/4)
