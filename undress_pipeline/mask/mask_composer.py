@@ -68,48 +68,67 @@ class MaskComposer:
     def __init__(self, checkpoint_mgr: CheckpointManager, allow_fallback: bool = False):
         self.checkpoint_mgr = checkpoint_mgr
         self.allow_fallback = allow_fallback
-        
+
         self.person_detector = PersonDetector(checkpoint_mgr, allow_fallback=allow_fallback)
         self.clothing_segmentor = ClothingSegmentor(checkpoint_mgr, allow_fallback=allow_fallback)
         self.edge_refiner = EdgeRefiner(checkpoint_mgr, allow_fallback=allow_fallback)
-        self.region_lock = RegionLock(safety_margin_px=5)
+        # 1px guard only: a large margin used to eat straps/sleeves
+        self.region_lock = RegionLock(safety_margin_px=1)
+
+        # Mask shaping
+        self.soft_threshold = 0.25   # include low-confidence garment pixels (straps)
+        self.closing_px = 6          # bridge thin straps into the garment body
+        self.dilation_px = 7         # cover seams / garment outline
+        self.blur_radius = 5         # feather (was 9 -> halo)
 
     def compose_mask(self, image: np.ndarray) -> Dict[str, Any]:
         """
         Processes an RGB image frame end-to-end to generate final clothing inpainting mask.
-        
+
         Returns dict containing:
          - 'final_binary_mask': (H, W) uint8 (255 for target clothing, 0 elsewhere)
          - 'final_alpha_mask': (H, W) float32 (0.0 to 1.0 soft mask)
-         - 'parse_map': (H, W) SCHP category map
+         - 'parse_map': (H, W) ATR-18 category map
          - 'protection_mask': (H, W) uint8 locked region mask
-         - 'raw_clothing_mask': (H, W) uint8 SCHP clothing mask
+         - 'raw_clothing_mask': (H, W) uint8 human-parsing clothing mask
          - 'boxes': person bounding boxes list
+         - 'face_box': face bbox derived from the parse map
+         - 'has_target': bool
         """
         h, w = image.shape[:2]
 
         # 1. Person Detection
         boxes = self.person_detector.detect(image)
 
-        # 2. SCHP ATR-18 Clothing Parsing
+        # 2. Human parsing -> clothing mask (argmax + low-confidence garment pixels)
         parse_map = self.clothing_segmentor.parse_image(image)
-        raw_clothing_mask = self.clothing_segmentor.get_clothing_mask(parse_map)
+        raw_clothing_mask = self.clothing_segmentor.get_soft_clothing_mask(
+            parse_map, threshold=self.soft_threshold
+        )
 
-        # 3. Region Lock Protection Mask (Face, Hair, Hands, Skin, Background)
+        # 2b. Close holes so thin straps/belts join the garment body
+        close_k = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (self.closing_px * 2 + 1, self.closing_px * 2 + 1)
+        )
+        raw_clothing_mask = cv2.morphologyEx(raw_clothing_mask, cv2.MORPH_CLOSE, close_k)
+
+        # 3. Region lock: background / face / hair / sunglasses only
         protection_mask = self.region_lock.generate_protection_mask(parse_map)
 
-        # 4. Enforce Lock Rule: Target = Clothing Mask AND NOT Protection Mask
-        constrained_clothing_mask = cv2.bitwise_and(raw_clothing_mask, cv2.bitwise_not(protection_mask))
+        # 4. Target = clothing AND NOT hard-protected
+        constrained_clothing_mask = cv2.bitwise_and(
+            raw_clothing_mask, cv2.bitwise_not(protection_mask)
+        )
 
-        # 5. Soft Edge Refinement
+        # 5. Soft edge refinement (wider dilation, tighter feather)
         final_binary_raw, final_alpha_raw = self.edge_refiner.refine_edges(
             image=image,
             binary_mask=constrained_clothing_mask,
-            dilation_px=3,
-            blur_radius=9
+            dilation_px=self.dilation_px,
+            blur_radius=self.blur_radius,
         )
 
-        # 6. Re-enforce Strict Region Lock: Zero target clothing pixels allowed on protected regions
+        # 6. Re-enforce region lock
         protection_not = cv2.bitwise_not(protection_mask)
         final_binary = cv2.bitwise_and(final_binary_raw, protection_not)
         final_alpha = final_alpha_raw * (protection_not.astype(np.float32) / 255.0)

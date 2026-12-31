@@ -27,6 +27,7 @@ import logging
 from pathlib import Path
 from typing import Dict, Optional, Set
 
+import cv2
 import numpy as np
 
 from undress_pipeline.runtime.checkpoint_manager import CheckpointManager
@@ -59,8 +60,20 @@ ATR_CLASSES = {
 # Categories considered target clothing for undressing / inpaint reconstruction
 CLOTHING_CATEGORIES: Set[int] = {5, 6, 7, 9, 11, 12}
 
-# Protected categories (Face, Hair, Skin, Limbs, Background)
-PROTECTED_CATEGORIES: Set[int] = {0, 2, 3, 4, 10, 13, 14, 15, 16, 17}
+# Hard-protected regions that must NEVER be touched: background, hair,
+# sunglasses, face. (Limbs/skin are NOT listed here on purpose: they are never
+# clothing anyway, and including them used to erode straps/sleeves that touch
+# arms, leaving garments half-inpainted.)
+PROTECTED_CATEGORIES: Set[int] = {0, 2, 3, 4, 13}
+
+# Skin / limbs: not target clothing, but must not shrink the clothing mask.
+SKIN_CATEGORIES: Set[int] = {10, 14, 15, 16, 17}
+
+# Face + hair only (used to keep the soft alpha feather from leaking onto them)
+FACE_HAIR_CATEGORIES: Set[int] = {2, 3, 4, 13}
+
+# segformer_b2_clothes label indices that represent clothing
+SEGFORMER_CLOTHING_IDS = [4, 5, 6, 7, 8, 14]  # upper, skirt, pants, dress, belt, scarf
 
 # segformer_b2_clothes label -> ATR-18 label
 # 0 Background, 1 Hat, 2 Hair, 3 Sunglasses, 4 Upper-clothes, 5 Skirt,
@@ -99,6 +112,7 @@ class ClothingSegmentor:
         self.device = "cpu"
         self.dtype = None
         self.ckpt_path: Optional[Path] = None
+        self.last_clothing_prob = None  # (H, W) float32 probability of "is clothing"
         self._init_model()
 
     # ------------------------------------------------------------------
@@ -202,6 +216,7 @@ class ClothingSegmentor:
         Returns a 2D uint8 array (H, W) of ATR-18 category indices.
         """
         h, w = image.shape[:2]
+        self.last_clothing_prob = None
 
         if self.backend == "schp" and self.model is not None:
             parse_map = self._parse_schp(image)
@@ -246,7 +261,15 @@ class ClothingSegmentor:
             from PIL import Image
 
             h, w = image.shape[:2]
-            inputs = self.processor(images=Image.fromarray(image), return_tensors="pt")
+            self.last_clothing_prob = None
+            # 768x768 instead of 512x512 -> thin straps / garment edges survive
+            try:
+                inputs = self.processor(
+                    images=Image.fromarray(image), return_tensors="pt",
+                    size={"height": 768, "width": 768},
+                )
+            except Exception:
+                inputs = self.processor(images=Image.fromarray(image), return_tensors="pt")
             # Match the model's device AND floating dtype (processor gives float32)
             model_dtype = self.dtype or next(self.model.parameters()).dtype
             inputs = {
@@ -258,6 +281,11 @@ class ClothingSegmentor:
                 logits = self.model(**inputs).logits  # (1, C, h/4, w/4)
                 upsampled = F.interpolate(
                     logits.float(), size=(h, w), mode="bilinear", align_corners=False
+                )
+                probs = torch.softmax(upsampled, dim=1)
+                clothing_idx = torch.tensor(SEGFORMER_CLOTHING_IDS, device=probs.device)
+                self.last_clothing_prob = (
+                    probs.index_select(1, clothing_idx).sum(dim=1)[0].cpu().numpy().astype(np.float32)
                 )
                 seg = upsampled.argmax(dim=1)[0].cpu().numpy().astype(np.uint8)
 
@@ -293,3 +321,19 @@ class ClothingSegmentor:
         """Extract a binary clothing mask (255 for target clothes, 0 elsewhere)."""
         targets = target_categories if target_categories is not None else CLOTHING_CATEGORIES
         return (np.isin(parse_map, list(targets)).astype(np.uint8)) * 255
+
+    def get_soft_clothing_mask(
+        self, parse_map: np.ndarray, threshold: float = 0.25
+    ) -> np.ndarray:
+        """
+        Union of the argmax clothing mask with low-confidence garment pixels.
+
+        Thin straps / sheer fabric are often argmax'ed as skin, but their
+        clothing probability is still ~0.2-0.4. Including them is what makes the
+        difference between "bra straps left behind" and a clean mask.
+        """
+        hard = self.get_clothing_mask(parse_map)
+        if self.last_clothing_prob is None:
+            return hard
+        soft = (self.last_clothing_prob >= threshold).astype(np.uint8) * 255
+        return cv2.bitwise_or(hard, soft)

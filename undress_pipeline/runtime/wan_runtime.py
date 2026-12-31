@@ -46,8 +46,14 @@ from undress_pipeline.runtime.lora_loader import LoRALoader
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PROMPT = "natural body skin, high quality skin texture, realistic lighting, detailed skin"
-DEFAULT_NEGATIVE_PROMPT = "clothes, fabric, dress, shirt, pants, low quality, unnatural skin, artifacts"
+DEFAULT_PROMPT = (
+    "smooth natural skin, realistic skin texture, matching surrounding skin tone, "
+    "photorealistic, soft lighting, high detail, seamless"
+)
+DEFAULT_NEGATIVE_PROMPT = (
+    "clothes, fabric, bra, strap, seam, dress, shirt, pants, text, watermark, "
+    "low quality, blurry, artifacts, plastic skin, cartoon"
+)
 WAN_VACE_REPO = "Wan-AI/Wan2.1-VACE-1.3B-Diffusers"
 
 # Memory budget for Colab/Kaggle T4 (15 GB VRAM, ~30 GB system RAM)
@@ -57,13 +63,12 @@ T4_CPU_MEMORY_LIMIT = "12GiB"
 # WanVACE requires height % 16 == 0 and width % 16 == 0 (vae_scale_factor 8 * patch 2)
 WAN_ALIGN = 16
 
-# Working pixel budget for a single inpainted keyframe (~0.4 MP).
-# 480x832 = 399360 px: sharp enough for body skin, small enough that one
-# 25-step keyframe takes seconds instead of an hour on a T4.
-WAN_MAX_PIXELS = 480 * 832
+# Working pixel budget for a single inpainted keyframe (~0.59 MP).
+# 576x1024 keeps skin detail on a 1080p source while staying fast on a T4.
+WAN_MAX_PIXELS = 576 * 1024
 
-DEFAULT_STEPS = 25
-DEFAULT_GUIDANCE = 5.0
+DEFAULT_STEPS = 30
+DEFAULT_GUIDANCE = 6.0
 
 
 def _log_ram(label: str):
@@ -478,6 +483,11 @@ class WanRuntime:
             if raw.shape[:2] != (h, w):
                 raw = cv2.resize(raw, (w, h), interpolation=cv2.INTER_LANCZOS4)
 
+            # 2b. Match generated skin tone/contrast to the surrounding skin,
+            #     then re-sharpen: this is what removes the "pasted patch" look.
+            raw = self._match_skin_tone(raw, image_rgb, mask_binary)
+            raw = self._unsharp(raw)
+
             # 3. Alpha-blend so protected pixels are byte-identical
             if alpha_mask is not None:
                 a3 = np.expand_dims(alpha_mask, -1).astype(np.float32)
@@ -625,6 +635,57 @@ class WanRuntime:
             arr = arr[..., :3]
 
         return arr
+
+    @staticmethod
+    def _match_skin_tone(
+        generated: np.ndarray,
+        original: np.ndarray,
+        mask_binary: np.ndarray,
+        strength: float = 0.75,
+        ring_px: int = 24,
+    ) -> np.ndarray:
+        """
+        Match the colour statistics of the generated region to the ring of real
+        skin around the mask (per channel mean + clipped std gain).
+        Removes the brightness/saturation seam of a "pasted" patch.
+        """
+        import cv2
+
+        if generated.shape != original.shape:
+            return generated
+
+        m = (mask_binary > 127).astype(np.uint8)
+        if int(m.sum()) < 64:
+            return generated
+
+        kernel = np.ones((ring_px * 2 + 1, ring_px * 2 + 1), np.uint8)
+        ring = cv2.dilate(m, kernel) - m
+
+        ring_px_vals = original[ring > 0]
+        gen_px_vals = generated[m > 0]
+        if ring_px_vals.size < 30 or gen_px_vals.size < 30:
+            return generated
+
+        out = generated.astype(np.float32)
+        for c in range(3):
+            ref = ring_px_vals[:, c].astype(np.float32)
+            gen = gen_px_vals[:, c].astype(np.float32)
+            mu_r, sd_r = float(ref.mean()), float(ref.std()) + 1e-6
+            mu_g, sd_g = float(gen.mean()), float(gen.std()) + 1e-6
+            gain = float(np.clip(sd_r / sd_g, 0.75, 1.35))
+            matched = (out[..., c] - mu_g) * gain + mu_r
+            out[..., c] = np.where(m > 0, out[..., c] * (1.0 - strength) + matched * strength, out[..., c])
+
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+    @staticmethod
+    def _unsharp(image: np.ndarray, amount: float = 0.45, sigma: float = 1.2) -> np.ndarray:
+        """Light unsharp mask so regenerated skin is not soft/blurry."""
+        import cv2
+
+        blur = cv2.GaussianBlur(image, (0, 0), sigma)
+        sharp = image.astype(np.float32) + amount * (image.astype(np.float32) - blur.astype(np.float32))
+        return np.clip(sharp, 0, 255).astype(np.uint8)
 
     def _synthetic_inpaint(
         self,

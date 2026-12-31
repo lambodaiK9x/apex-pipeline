@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 class RegionLock:
     """Extracts and dilates safety region-lock masks for protected anatomical regions."""
 
-    def __init__(self, protected_categories: Optional[Set[int]] = None, safety_margin_px: int = 5):
+    def __init__(self, protected_categories: Optional[Set[int]] = None, safety_margin_px: int = 1):
         self.protected_categories = protected_categories if protected_categories is not None else PROTECTED_CATEGORIES
         self.safety_margin_px = safety_margin_px
 
